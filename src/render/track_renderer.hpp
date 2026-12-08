@@ -13,7 +13,10 @@
 namespace tp::gfx {
 
 // World height of a free-form track's rail top for a sample height (fine units).
-float trackRailY(i32 fineHeight);
+float trackRailY(float fineHeight);
+inline float trackRailY(i32 fineHeight) { return trackRailY(static_cast<float>(fineHeight)); }
+// Continuous world position (x, rail top y, z) along a free-form track edge, matching the rendered rails.
+glm::dvec3 trackWorldPoint(const World& world, const TrackEdge& edge, bool forward, double dist);
 
 class TrackRenderer {
 public:

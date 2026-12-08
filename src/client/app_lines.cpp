@@ -202,7 +202,7 @@ std::vector<glm::dvec3> railRoute(const World& w, StationId from, StationId to) 
                 const usize n = edge->samples.size();
                 for (usize i = 0; i < n; ++i) {
                     const TrackSample& s = edge->samples[r.forward ? i : n - 1 - i];
-                    points.push_back({s.p.x / static_cast<double>(kTrackUnits), s.h / static_cast<double>(kSubLevels) * 0.5 + kRouteLift,
+                    points.push_back({s.p.x / static_cast<double>(kTrackUnits), s.hf / static_cast<double>(kSubLevels) * 0.5 + kRouteLift,
                                       s.p.z / static_cast<double>(kTrackUnits)});
                 }
             }

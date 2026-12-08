@@ -6,6 +6,8 @@
 #include "render/track_renderer.hpp"
 #include "sim/rail.hpp"
 #include "sim/road.hpp"
+#include "sim/road_path.hpp"
+#include "sim/track.hpp"
 #include "sim/water_path.hpp"
 
 #include <glm/gtc/constants.hpp>
@@ -133,7 +135,13 @@ std::optional<glm::dvec3> trainPoint(const World& w, const Vehicle& v, double he
     if (s >= 0.0) {
         const double l0 = segLength(v.trail.front());
         if (s <= l0 || v.ahead.empty()) return pointOnSeg(w, v.trail.front(), std::min(s, l0));
-        return pointOnSeg(w, v.ahead.front(), s - l0);
+        double ahead = s - l0;
+        for (const TrackSeg& seg : v.ahead) {
+            const double l = segLength(seg);
+            if (ahead <= l) return pointOnSeg(w, seg, ahead);
+            ahead -= l;
+        }
+        return pointOnSeg(w, v.ahead.back(), segLength(v.ahead.back()));
     }
     double remaining = -s;
     for (usize i = 1; i < v.trail.size(); ++i) {
@@ -148,11 +156,6 @@ std::optional<glm::dvec3> trainPoint(const World& w, const Vehicle& v, double he
 
 namespace {
 
-glm::dvec3 freeTrackWorld(const TrackEdge& e, bool forward, double dist) {
-    const TrackSample s = track::pointOn(e, forward, static_cast<i32>(dist));
-    return {s.p.x / static_cast<double>(kTrackUnits), trackRailY(s.h), s.p.z / static_cast<double>(kTrackUnits)};
-}
-
 // Point `back` units behind the (extrapolated) head of a train on free-form track.
 std::optional<glm::dvec3> freeTrackPoint(const World& w, const Vehicle& v, double head, double back) {
     if (v.runs.empty()) return std::nullopt;
@@ -160,16 +163,24 @@ std::optional<glm::dvec3> freeTrackPoint(const World& w, const Vehicle& v, doubl
     if (!e0) return std::nullopt;
     const double s = head - back;
     if (s >= 0.0) {
-        if (s <= e0->length || v.runsAhead.empty()) return freeTrackWorld(*e0, v.runs.front().forward, std::min<double>(s, e0->length));
-        const TrackEdge* e1 = w.trackEdges.tryGet(v.runsAhead.front().edge);
-        if (!e1) return std::nullopt;
-        return freeTrackWorld(*e1, v.runsAhead.front().forward, s - e0->length);
+        if (s <= e0->length || v.runsAhead.empty())
+            return trackWorldPoint(w, *e0, v.runs.front().forward, std::min<double>(s, e0->length));
+        double ahead = s - e0->length;
+        for (const EdgeRun& run : v.runsAhead) {
+            const TrackEdge* e = w.trackEdges.tryGet(run.edge);
+            if (!e) return std::nullopt;
+            if (ahead <= e->length) return trackWorldPoint(w, *e, run.forward, ahead);
+            ahead -= e->length;
+        }
+        const EdgeRun& last = v.runsAhead.back();
+        const TrackEdge* el = w.trackEdges.tryGet(last.edge);
+        return el ? std::optional<glm::dvec3>(trackWorldPoint(w, *el, last.forward, el->length)) : std::nullopt;
     }
     double remaining = -s;
     for (usize i = 1; i < v.runs.size(); ++i) {
         const TrackEdge* e = w.trackEdges.tryGet(v.runs[i].edge);
         if (!e) return std::nullopt;
-        if (remaining <= e->length) return freeTrackWorld(*e, v.runs[i].forward, e->length - remaining);
+        if (remaining <= e->length) return trackWorldPoint(w, *e, v.runs[i].forward, e->length - remaining);
         remaining -= e->length;
     }
     return std::nullopt; // inside the depot
@@ -207,39 +218,124 @@ void trainCarPoses(const World& w, const Vehicle& v, double tickFraction, std::v
 
 namespace {
 
+// True when `neighbour(tile, d)` is a drivable tile meeting `tile` seamlessly at their shared edge.
+bool roadEdgeMatches(const World& w, TilePos tile, Dir d) {
+    const TilePos n = neighbour(tile, d);
+    const Tile* nt = w.map.tile(n);
+    if (!nt || (nt->type != TileType::Road && nt->type != TileType::Station && nt->type != TileType::Depot))
+        return false;
+    const glm::vec2 e = edgeMid(d), oe = edgeMid(opposite(d));
+    return std::abs(roadSurfaceY(w, tile, e.x, e.y) - roadSurfaceY(w, n, oe.x, oe.y)) < 0.01f;
+}
+
+// Road surface height at world point `q`, seamlessly crossing into connected entry/exit neighbours
+// so vehicles tilt and rise smoothly across slope transitions, hill crests and bridge approaches.
+double sampleConnectedRoadY(const World& w, TilePos tile, Dir entry, Dir exit, glm::dvec2 q) {
+    const TilePos t{static_cast<i32>(std::floor(q.x)), static_cast<i32>(std::floor(q.y))};
+    if (t == tile) {
+        return roadSurfaceY(w, tile, std::clamp(static_cast<float>(q.x - tile.x), 0.0f, 1.0f),
+                            std::clamp(static_cast<float>(q.y - tile.y), 0.0f, 1.0f));
+    }
+    for (const Dir d : {entry, exit}) {
+        if (t == neighbour(tile, d) && roadEdgeMatches(w, tile, d)) {
+            return roadSurfaceY(w, t, std::clamp(static_cast<float>(q.x - t.x), 0.0f, 1.0f),
+                                std::clamp(static_cast<float>(q.y - t.y), 0.0f, 1.0f));
+        }
+    }
+    return roadSurfaceY(w, tile, std::clamp(static_cast<float>(q.x - tile.x), 0.0f, 1.0f),
+                        std::clamp(static_cast<float>(q.y - tile.y), 0.0f, 1.0f));
+}
+
+glm::dvec2 curvePointAt(const RoadCurve& c, double s) {
+    const std::vector<TrackSample>& sm = c.samples;
+    s = std::clamp(s, 0.0, static_cast<double>(c.length));
+    const auto it = std::upper_bound(sm.begin(), sm.end(), s, [](double v, const TrackSample& x) { return v < x.s; });
+    const usize i = std::min(static_cast<usize>(std::max<std::ptrdiff_t>(it - sm.begin(), 1) - 1), sm.size() - 2);
+    const TrackSample& a = sm[i];
+    const TrackSample& b = sm[i + 1];
+    const double k = std::clamp((s - a.s) / std::max(1, b.s - a.s), 0.0, 1.0);
+    return glm::mix(glm::dvec2(a.p.x, a.p.z), glm::dvec2(b.p.x, b.p.z), k) / static_cast<double>(kTrackUnits);
+}
+
 // A road vehicle following a curved road rides along its centre line in the right-hand lane,
 // `progress` units into its tile (a little beyond while it is about to leave the tile).
-std::optional<VehiclePose> curvePose(const World& w, TilePos tile, Dir entry, Dir exit, double progress) {
+std::optional<VehiclePose> curvePose(const World& w, TilePos tile, Dir entry, Dir exit, double progress,
+                                     double halfWheelbase) {
     const roadcurves::Place on = roadcurves::follow(w, tile, entry, exit);
     if (!on.curve || on.curve->samples.size() < 2) return std::nullopt;
     const RoadCurve& c = *on.curve;
     const double span = on.end() - on.begin();
     const double len = std::max(1.0, std::abs(span));
     const double s = std::clamp(on.begin() + span * (progress / len), 0.0, static_cast<double>(c.length));
-    const std::vector<TrackSample>& sm = c.samples;
-    const auto it = std::upper_bound(sm.begin(), sm.end(), s, [](double v, const TrackSample& x) { return v < x.s; });
-    const usize i = std::min(static_cast<usize>(std::max<std::ptrdiff_t>(it - sm.begin(), 1) - 1), sm.size() - 2);
-    const TrackSample& a = sm[i];
-    const TrackSample& b = sm[i + 1];
-    const double k = std::clamp((s - a.s) / std::max(1, b.s - a.s), 0.0, 1.0);
-    const glm::dvec2 centre = glm::mix(glm::dvec2(a.p.x, a.p.z), glm::dvec2(b.p.x, b.p.z), k) / static_cast<double>(kTrackUnits);
-    // Heading from a few samples either side, so it turns smoothly.
-    const TPoint behind = sm[i >= 2 ? i - 2 : 0].p, ahead = sm[std::min(i + 3, sm.size() - 1)].p;
-    glm::dvec2 d(static_cast<double>(ahead.x) - behind.x, static_cast<double>(ahead.z) - behind.z);
-    d = glm::length(d) > 0.0 ? glm::normalize(d) : glm::dvec2(1.0, 0.0);
+    const glm::dvec2 centre = curvePointAt(c, s);
+    // Symmetric heading over a short window around `s`, matching the road grid at both ends.
+    constexpr double kTangentWindow = 32.0;
+    const double win = std::min({kTangentWindow, s, static_cast<double>(c.length) - s});
+    glm::dvec2 d;
+    if (win >= 1.0) {
+        d = curvePointAt(c, s + win) - curvePointAt(c, s - win);
+    } else {
+        const TilePos axis = dirOffset(s <= 1.0 ? c.sideA : opposite(c.sideB));
+        d = glm::dvec2(static_cast<double>(axis.x), static_cast<double>(axis.y));
+    }
+    d = glm::length(d) > 1e-9 ? glm::normalize(d) : glm::dvec2(1.0, 0.0);
     if (!on.forward) d = -d;
     const glm::dvec2 pos = centre + glm::dvec2(-d.y, d.x) * static_cast<double>(kLaneOffset);
-    // The road's surface under the vehicle, as drawn.
-    const auto surface = [&](glm::dvec2 q) {
-        const float edge = roadSurfaceY(w, tile, std::clamp(static_cast<float>(q.x - tile.x), 0.0f, 1.0f),
-                                        std::clamp(static_cast<float>(q.y - tile.y), 0.0f, 1.0f));
-        return curvedRoadY(w, c, q.x, q.y, edge);
+    // The road's surface under the vehicle, as drawn (matching buildRoadCurveMesh on the verge).
+    const TilePos centreTile{static_cast<i32>(std::floor(centre.x)), static_cast<i32>(std::floor(centre.y))};
+    const float centreY = roadSurfaceY(w, centreTile, std::clamp(static_cast<float>(centre.x - centreTile.x), 0.0f, 1.0f),
+                                       std::clamp(static_cast<float>(centre.y - centreTile.y), 0.0f, 1.0f));
+    const auto surface = [&](glm::dvec2 q) -> double {
+        const TilePos qt{static_cast<i32>(std::floor(q.x)), static_cast<i32>(std::floor(q.y))};
+        if (qt == c.a || qt == c.b || std::find(c.tiles.begin(), c.tiles.end(), qt) != c.tiles.end()) {
+            return roadSurfaceY(w, qt, std::clamp(static_cast<float>(q.x - qt.x), 0.0f, 1.0f),
+                                std::clamp(static_cast<float>(q.y - qt.y), 0.0f, 1.0f));
+        }
+        if (const Tile* nt = w.map.tile(qt);
+            nt && (nt->type == TileType::Road || nt->type == TileType::Station || nt->type == TileType::Depot)) {
+            for (const TilePos end : {c.a, c.b}) {
+                for (const Dir dir : kDirs) {
+                    if (qt == neighbour(end, dir) && roadEdgeMatches(w, end, dir)) {
+                        return roadSurfaceY(w, qt, std::clamp(static_cast<float>(q.x - qt.x), 0.0f, 1.0f),
+                                            std::clamp(static_cast<float>(q.y - qt.y), 0.0f, 1.0f));
+                    }
+                }
+            }
+        }
+        return std::max(centreY, static_cast<float>(terrainHeightAt(w.map, q.x, q.y)));
     };
+    const double yFront = surface(pos + d * halfWheelbase);
+    const double yRear = surface(pos - d * halfWheelbase);
     VehiclePose pose;
-    pose.pos = glm::dvec3(pos.x, surface(pos) + 0.03, pos.y);
+    pose.pos = glm::dvec3(pos.x, (yFront + yRear) * 0.5 + 0.03, pos.y);
     pose.yaw = static_cast<float>(std::atan2(-d.y, d.x));
-    pose.pitch = std::atan2(surface(pos + d * 0.15) - surface(pos - d * 0.15), 0.3f);
+    pose.pitch = static_cast<float>(std::atan2(yFront - yRear, 2.0 * halfWheelbase));
     return pose;
+}
+
+VehiclePose roadPoseAt(const World& w, TilePos tile, Dir entry, Dir exit, double progress, double halfWheelbase) {
+    if (auto onCurve = curvePose(w, tile, entry, exit, progress, halfWheelbase)) return *onCurve;
+    const i32 len = pathLength(entry, exit);
+    const float t = static_cast<float>(std::clamp(progress / len, 0.0, 1.0));
+    const Dir travel = opposite(entry);
+    const LocalPoint lp = canonical(turnKind(entry, exit), t);
+    const glm::vec2 p = rotatePoint(lp.p, travel);
+    const glm::vec2 d = rotateDir(lp.dir, travel);
+    const glm::dvec2 worldPos(tile.x + static_cast<double>(p.x), tile.y + static_cast<double>(p.y));
+    const glm::dvec2 dir(d.x, d.y);
+    const double yFront = sampleConnectedRoadY(w, tile, entry, exit, worldPos + dir * halfWheelbase);
+    const double yRear = sampleConnectedRoadY(w, tile, entry, exit, worldPos - dir * halfWheelbase);
+    VehiclePose pose;
+    pose.pos = glm::dvec3(worldPos.x, (yFront + yRear) * 0.5 + 0.03, worldPos.y);
+    pose.yaw = std::atan2(-d.y, d.x);
+    pose.pitch = static_cast<float>(std::atan2(yFront - yRear, 2.0 * halfWheelbase));
+    return pose;
+}
+
+bool closedRoadCrossing(const World& w, TilePos pos) {
+    const Tile* tile = w.map.tile(pos);
+    if (!tile || tile->type != TileType::Road) return false;
+    return (tile->rail && (tile->extra2 & tile->rail)) || track::crossingClosed(w, pos);
 }
 
 float headingYaw(u8 h) {
@@ -288,38 +384,56 @@ std::optional<VehiclePose> vehiclePose(const World& w, const Vehicle& v, double 
         return poses.front().pose;
     }
     if (v.state == VehicleState::InDepot) return std::nullopt;
-    const i32 len = pathLength(v.entry, v.exit);
+    const double halfWheelbase = tramSectionCount(v) > 1
+                                     ? static_cast<double>(tramSectionLength(v)) * 0.4
+                                     : std::clamp(static_cast<double>(v.info().length) / 32.0 * 0.65, 0.16, 0.24);
+    TilePos tile = v.tile;
+    Dir entry = v.entry, exit = v.exit;
     double progress = v.progress;
     if (v.state == VehicleState::Driving && !v.stopped) progress += v.speed * tickFraction;
-    if (auto onCurve = curvePose(w, v.tile, v.entry, v.exit, progress)) return onCurve;
-    const float t = static_cast<float>(std::clamp(progress / len, 0.0, 1.0));
-    const Dir travel = opposite(v.entry);
-    const LocalPoint lp = canonical(turnKind(v.entry, v.exit), t);
-    const glm::vec2 p = rotatePoint(lp.p, travel);
-    const glm::vec2 d = rotateDir(lp.dir, travel);
-    VehiclePose pose;
-    const float y = roadSurfaceY(w, v.tile, std::clamp(p.x, 0.0f, 1.0f), std::clamp(p.y, 0.0f, 1.0f));
-    pose.pos = glm::dvec3(v.tile.x + p.x, y + 0.03, v.tile.y + p.y);
-    pose.yaw = std::atan2(-d.y, d.x);
-    // Pitch from the surface slope along the heading.
-    const float ahead = roadSurfaceY(w, v.tile, std::clamp(p.x + d.x * 0.15f, 0.0f, 1.0f),
-                                     std::clamp(p.y + d.y * 0.15f, 0.0f, 1.0f));
-    const float behind = roadSurfaceY(w, v.tile, std::clamp(p.x - d.x * 0.15f, 0.0f, 1.0f),
-                                      std::clamp(p.y - d.y * 0.15f, 0.0f, 1.0f));
-    pose.pitch = std::atan2(ahead - behind, 0.3f);
-    return pose;
+    const i32 len = roadcurves::pathLength(w, tile, entry, exit);
+    if (v.stopAtMiddle) {
+        progress = std::min(progress, static_cast<double>(len) * 0.5);
+    } else if (progress > len) {
+        const VehicleType type = v.info().type;
+        const auto order = targetOrder(v);
+        const DepotId allow = order && order->kind == OrderKind::Depot ? order->depot : v.depot;
+        const TilePos nextTile = neighbour(tile, exit);
+        if (roadLinkOpen(w, tile, exit, type, allow) && !closedRoadCrossing(w, nextTile)) {
+            const Dir nextEntry = opposite(exit);
+            std::optional<Dir> nextExit = roadcurves::onwardSide(w, nextTile, nextEntry);
+            if (!nextExit && v.pathIndex < v.path.size()) {
+                const Dir planned = static_cast<Dir>(v.path[v.pathIndex] & 3);
+                if (roadLinkOpen(w, nextTile, planned, type, allow)) nextExit = planned;
+            }
+            if (!nextExit) {
+                const Dir travel = opposite(nextEntry);
+                for (const Dir d : {travel, rotateCW(travel), rotateCCW(travel)}) {
+                    if (roadLinkOpen(w, nextTile, d, type, allow)) {
+                        nextExit = d;
+                        break;
+                    }
+                }
+            }
+            if (nextExit) {
+                progress -= len;
+                tile = nextTile;
+                entry = nextEntry;
+                exit = *nextExit;
+            }
+        }
+    }
+    return roadPoseAt(w, tile, entry, exit, progress, halfWheelbase);
 }
 
 std::optional<VehiclePose> privateCarPose(const World& w, const Person& p, double fraction) {
     if (p.state != PersonState::Driving || !p.carStarted || p.carIndex >= p.carPath.size()) return std::nullopt;
-    Vehicle car;
-    car.model = 0; car.tile = p.carPath[p.carIndex];
-    car.entry = privatecars::entry(p); car.exit = privatecars::exit(p);
-    car.state = VehicleState::Driving;
+    const TilePos tile = p.carPath[p.carIndex];
+    const Dir entry = privatecars::entry(p), exit = privatecars::exit(p);
     const double along =
         std::clamp((w.clock.tick + fraction - p.carStepStart) / static_cast<double>(privatecars::stepTicks(w, p)), 0.0, 1.0);
-    car.progress = static_cast<i32>(along * roadcurves::pathLength(w, car.tile, car.entry, car.exit));
-    return vehiclePose(w, car, 0);
+    const double progress = along * static_cast<double>(roadcurves::pathLength(w, tile, entry, exit));
+    return roadPoseAt(w, tile, entry, exit, progress, 0.16);
 }
 
 int tramSectionCount(const Vehicle& v) {
@@ -338,6 +452,7 @@ void tramSectionPoses(const World& w, const Vehicle& v, double fraction, std::ve
     const double section = tramSectionLength(v);
     double head = v.progress;
     if (v.state == VehicleState::Driving && !v.stopped) head += v.speed * fraction;
+    if (v.stopAtMiddle) head = std::min(head, static_cast<double>(pathLength(v.entry, v.exit)) * 0.5);
     const auto roadPoint = [&](double back) {
         double s = head - back * kTrackUnits;
         TrackSeg segment{v.tile, v.entry, v.exit};

@@ -6,6 +6,10 @@
 #include "sim/town.hpp"
 #include "sim/track.hpp"
 #include "sim/world.hpp"
+#ifdef TP_TEST_RENDERING
+#include "render/track_renderer.hpp"
+#include "render/vehicle_pose.hpp"
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -857,4 +861,97 @@ TEST_CASE("track: splitting track a train holds keeps the train on its way") {
     }
     CHECK(!v.lost);
     CHECK(visits >= 4);
+}
+
+TEST_CASE("track: inclines have smooth continuous height profiles and smooth train movement") {
+    TrackWorld tw;
+    // Build a smooth hill climbing 3 whole levels (48 fine units) over 12 tiles (4 fine units/tile).
+    for (i32 y = 1; y < 63; ++y) {
+        for (i32 x = 1; x < 63; ++x) {
+            i32 h = 4 * kSubLevels;
+            if (x >= 18 && x <= 30) h = 4 * kSubLevels + (x - 18) * 4;
+            else if (x > 30) h = 7 * kSubLevels;
+            tw.w.map.setCornerFine(x, y, static_cast<u16>(h));
+        }
+    }
+    REQUIRE(tw.run(CmdBuildTrackStation{freeAnchor(at(6, 20)), at(12, 20)}).ok);
+    REQUIRE(tw.run(CmdBuildTrackStation{freeAnchor(at(38, 20)), at(44, 20)}).ok);
+    REQUIRE(tw.run(CmdBuildTrack{nodeAnchor(tw.w, at(12, 20), TDir{kDirOne, 0}),
+                                 nodeAnchor(tw.w, at(38, 20), TDir{-kDirOne, 0})})
+                .ok);
+    const CommandResult dep = tw.run(CmdBuildTrackDepot{track::nodeNear(tw.w, at(6, 20), 40)});
+    REQUIRE(dep.ok);
+
+    // Every sloped plain edge must have smoothly varying continuous heights `hf` (no integer staircase).
+    int slopedSegments = 0;
+    for (const auto [id, e] : tw.w.trackEdges) {
+        if (e.kind != TrackKind::Plain || e.samples.size() < 4) continue;
+        if (std::abs(e.samples.back().hf - e.samples.front().hf) < 2.0f) continue;
+        for (usize i = 1; i + 1 < e.samples.size(); ++i) {
+            const float d0 = e.samples[i].hf - e.samples[i - 1].hf;
+            const float d1 = e.samples[i + 1].hf - e.samples[i].hf;
+            const float s0 = static_cast<float>(std::max(1, e.samples[i].s - e.samples[i - 1].s));
+            const float s1 = static_cast<float>(std::max(1, e.samples[i + 1].s - e.samples[i].s));
+            const float g0 = d0 / s0 * kTrackUnits;
+            const float g1 = d1 / s1 * kTrackUnits;
+            CHECK(std::abs(g1 - g0) < 0.35f);
+            ++slopedSegments;
+        }
+    }
+    CHECK(slopedSegments > 20);
+
+#ifdef TP_TEST_RENDERING
+    const StationId a = stationAt(tw.w, at(9, 20));
+    const StationId b = stationAt(tw.w, at(41, 20));
+    REQUIRE(a.valid());
+    REQUIRE(b.valid());
+    const CommandResult buy = tw.run(CmdBuyVehicle{DepotId(dep.createdId), 7});
+    REQUIRE(buy.ok);
+    const VehicleId train(buy.createdId);
+    REQUIRE(tw.run(CmdAddCarriage{train, 11}).ok);
+    REQUIRE(tw.run(CmdAddCarriage{train, 11}).ok);
+    Order oa, ob;
+    oa.station = a;
+    ob.station = b;
+    REQUIRE(tw.run(CmdSetOrders{train, {oa, ob}}).ok);
+    REQUIRE(tw.run(CmdStartStopVehicle{train}).ok);
+
+    // Track train car poses across the entire climb and descent at fine sub-tick steps.
+    bool sawClimb = false, sawDescent = false;
+    std::vector<gfx::CarPose> prev;
+    double maxYAccel = 0.0;
+    float maxPitchStep = 0.0f;
+    for (i64 tick = 0; tick < 800; ++tick) {
+        tw.w.tick();
+        const Vehicle& v = tw.w.vehicles[train];
+        if (v.state != VehicleState::Driving || v.speed == 0) {
+            prev.clear();
+            continue;
+        }
+        for (int sub = 0; sub < 5; ++sub) {
+            std::vector<gfx::CarPose> cur;
+            gfx::trainCarPoses(tw.w, v, sub * 0.2, cur);
+            if (cur.size() == 3 && prev.size() == 3) {
+                for (usize c = 0; c < 3; ++c) {
+                    const double dy = std::abs(cur[c].pose.pos.y - prev[c].pose.pos.y);
+                    const double ds = glm::length(glm::dvec2(cur[c].pose.pos.x - prev[c].pose.pos.x,
+                                                             cur[c].pose.pos.z - prev[c].pose.pos.z));
+                    const float dp = std::abs(cur[c].pose.pitch - prev[c].pose.pitch);
+                    if (ds > 1e-6 && ds < 0.1) {
+                        maxYAccel = std::max(maxYAccel, dy / ds);
+                        maxPitchStep = std::max(maxPitchStep, dp);
+                    }
+                    if (cur[c].pose.pitch > 0.04f) sawClimb = true;
+                    if (cur[c].pose.pitch < -0.04f) sawDescent = true;
+                }
+            }
+            prev = std::move(cur);
+        }
+    }
+    CHECK(sawClimb);
+    CHECK(sawDescent);
+    // Old quantized track had ~0.12 rad (7 deg) pitch jumps and sudden vertical jumps; smooth profile stays gentle.
+    CHECK(maxPitchStep < 0.02f);
+    CHECK(maxYAccel < 0.35);
+#endif
 }
