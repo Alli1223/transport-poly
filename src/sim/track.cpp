@@ -78,7 +78,16 @@ std::vector<TrackSample> sampleCurve(const Curve& c, i32 h0, i64 g0, i32 h1, i64
     }
     const i64 len = std::max<i64>(1, s);
     const i64 t0 = g0 * len / kGradeOne, t1 = g1 * len / kGradeOne;
-    for (TrackSample& sm : out) sm.h = static_cast<i32>(hermite(sm.s * kT / len, h0, t0, h1, t1));
+    const double dlen = static_cast<double>(len);
+    const double dt0 = static_cast<double>(g0) * dlen / static_cast<double>(kGradeOne);
+    const double dt1 = static_cast<double>(g1) * dlen / static_cast<double>(kGradeOne);
+    for (TrackSample& sm : out) {
+        const double u = static_cast<double>(sm.s) / dlen;
+        const double u2 = u * u, u3 = u2 * u;
+        sm.hf = static_cast<float>((2.0 * u3 - 3.0 * u2 + 1.0) * h0 + (u3 - 2.0 * u2 + u) * dt0 +
+                                   (-2.0 * u3 + 3.0 * u2) * h1 + (u3 - u2) * dt1);
+        sm.h = static_cast<i32>(hermite(sm.s * kT / len, h0, t0, h1, t1));
+    }
     return out;
 }
 
@@ -1341,9 +1350,10 @@ TrackSample pointOn(const TrackEdge& e, bool forward, i32 dist) {
     const TrackSample& b = sm[std::min(i + 1, sm.size() - 1)];
     const i64 span = std::max(1, b.s - a.s);
     const i64 t = std::clamp<i64>(s - a.s, 0, span);
+    const float hf = a.hf + (b.hf - a.hf) * static_cast<float>(t) / static_cast<float>(span);
     return {TPoint{static_cast<i32>(a.p.x + (static_cast<i64>(b.p.x) - a.p.x) * t / span),
                    static_cast<i32>(a.p.z + (static_cast<i64>(b.p.z) - a.p.z) * t / span)},
-            static_cast<i32>(a.h + (static_cast<i64>(b.h) - a.h) * t / span), s};
+            static_cast<i32>(a.h + (static_cast<i64>(b.h) - a.h) * t / span), s, hf};
 }
 
 bool reservable(const World& w, TrackEdgeId id, VehicleId train) {

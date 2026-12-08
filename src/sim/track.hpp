@@ -126,8 +126,9 @@ struct TrackSpan {
 
 struct TrackSample {
     TPoint p;
-    i32 h = 0; // rail height, fine units
-    i32 s = 0; // distance along the edge, units
+    i32 h = 0;       // rail height, whole fine units (deterministic simulation)
+    i32 s = 0;       // distance along the edge, units
+    float hf = 0.0f; // continuous rail height, fine units (smooth rendering and poses)
 };
 
 struct TrackEdge {

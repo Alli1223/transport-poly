@@ -27,9 +27,10 @@ TPoint toTrack(const glm::dvec3& p) {
     return {static_cast<i32>(std::lround(p.x * kTrackUnits)), static_cast<i32>(std::lround(p.z * kTrackUnits))};
 }
 
-glm::dvec3 toWorld(TPoint p, i32 h, double lift) {
+glm::dvec3 toWorld(TPoint p, float h, double lift) {
     return {p.x / static_cast<double>(kTrackUnits), gfx::trackRailY(h) + lift, p.z / static_cast<double>(kTrackUnits)};
 }
+glm::dvec3 toWorld(TPoint p, i32 h, double lift) { return toWorld(p, static_cast<float>(h), lift); }
 
 // A translucent ribbon along sampled track (the build preview).
 void addRibbon(std::vector<gfx::OverlayQuad>& out, const std::vector<TrackSample>& sm, double halfWidth, u32 color,
@@ -44,7 +45,7 @@ void addRibbon(std::vector<gfx::OverlayQuad>& out, const std::vector<TrackSample
         return glm::dvec2(t.y, -t.x) * halfWidth;
     };
     for (usize i = 0; i + 1 < sm.size(); ++i) {
-        const glm::dvec3 a = toWorld(sm[i].p, sm[i].h, lift), b = toWorld(sm[i + 1].p, sm[i + 1].h, lift);
+        const glm::dvec3 a = toWorld(sm[i].p, sm[i].hf, lift), b = toWorld(sm[i + 1].p, sm[i + 1].hf, lift);
         const glm::dvec2 la = left(i), lb = left(i + 1);
         out.push_back({{{a.x + la.x, a.y, a.z + la.y},
                         {b.x + lb.x, b.y, b.z + lb.y},
@@ -519,7 +520,8 @@ void App::handleTrackTool(std::vector<gfx::OverlayQuad>& overlays) {
         addPlanRibbon(overlays, plan, 0.34);
     } else {
         // Nothing planned (too short, explored, ...): a thin line shows where the track would go.
-        addRibbon(overlays, {TrackSample{from.pos, track::terrainAt(w, from.pos), 0}, TrackSample{to.pos, track::terrainAt(w, to.pos), 1}},
+        const i32 h0 = track::terrainAt(w, from.pos), h1 = track::terrainAt(w, to.pos);
+        addRibbon(overlays, {TrackSample{from.pos, h0, 0, static_cast<float>(h0)}, TrackSample{to.pos, h1, 1, static_cast<float>(h1)}},
                   0.08, gfx::rgba(250, 90, 80, 130));
     }
     planTooltip(w, plan, uiScale_);

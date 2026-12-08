@@ -14,7 +14,7 @@ namespace {
 constexpr i32 kSpacing = 360; // track units between masts
 
 glm::vec3 railPoint(const TrackSample& s, const glm::dvec3& origin) {
-    return glm::vec3(glm::dvec3(s.p.x / static_cast<double>(kTrackUnits), s.h / static_cast<double>(kSubLevels) * 0.5,
+    return glm::vec3(glm::dvec3(s.p.x / static_cast<double>(kTrackUnits), s.hf / static_cast<double>(kSubLevels) * 0.5,
                                 s.p.z / static_cast<double>(kTrackUnits)) -
                      origin);
 }

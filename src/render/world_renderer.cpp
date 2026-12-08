@@ -307,7 +307,7 @@ void WorldRenderer::collectLamps(const World& world, const glm::dvec3& origin, c
             t = glm::length(t) > 0.0f ? glm::normalize(t) : glm::vec2(1, 0);
             const glm::vec2 left(t.y, -t.x);
             const double cx = c.p.x / double(kTrackUnits), cz = c.p.z / double(kTrackUnits);
-            const float y = trackRailY(c.h) + 0.017f + 0.42f;
+            const float y = trackRailY(c.hf) + 0.017f + 0.42f;
             for (const float side : {-1.0f, 1.0f})
                 glows_.push_back({rel(cx + left.x * side * 0.65, y, cz + left.y * side * 0.65), cool, 0.32f,
                                   night * 0.9f});

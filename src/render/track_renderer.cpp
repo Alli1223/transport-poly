@@ -1,5 +1,6 @@
 #include "render/track_renderer.hpp"
 
+#include "render/picking.hpp"
 #include "render/station_style.hpp"
 #include "render/terrain_mesher.hpp"
 #include "render/vehicle_pose.hpp"
@@ -78,9 +79,66 @@ StationUse useOf(const World& world, const TrackEdge& edge) {
     return s ? s->use : StationUse::Both;
 }
 
+bool nearTunnel(const World& world, const TrackEdge& edge, double s) {
+    constexpr double kMargin = static_cast<double>(kTrackUnits);
+    for (const TrackSpan& sp : edge.spans)
+        if (sp.kind == TrackStructure::Tunnel && s >= sp.s0 - kMargin && s <= sp.s1 + kMargin) return true;
+    const auto endHasTunnel = [&](TrackNodeId nid, u8 side) {
+        const TrackNode* n = world.trackNodes.tryGet(nid);
+        if (!n) return false;
+        const u8 otherSide = static_cast<u8>(1 - side);
+        for (u8 slot = 0; slot < 2; ++slot) {
+            const TrackEdge* other = world.trackEdges.tryGet(n->edges[otherSide * 2u + slot]);
+            if (!other) continue;
+            const bool atEndB = other->b == nid && other->sideB == otherSide;
+            for (const TrackSpan& sp : other->spans)
+                if (sp.kind == TrackStructure::Tunnel &&
+                    (atEndB ? sp.s1 >= other->length - kTrackUnits : sp.s0 <= kTrackUnits))
+                    return true;
+        }
+        return false;
+    };
+    if (s <= kMargin && endHasTunnel(edge.a, edge.sideA)) return true;
+    if (s >= edge.length - kMargin && endHasTunnel(edge.b, edge.sideB)) return true;
+    return false;
+}
+
+double liftedTrackBaseY(const World& world, const TrackEdge& edge, double x, double z, double nominalY, double s) {
+    if (track::structureAt(edge.spans, static_cast<i32>(std::lround(s))) != TrackStructure::Ground ||
+        nearTunnel(world, edge, s))
+        return nominalY;
+    const double ground = terrainHeightAt(world.map, x, z);
+    return std::max(nominalY, ground + 0.012 - static_cast<double>(kBallastTop));
+}
+
 } // namespace
 
-float trackRailY(i32 fineHeight) { return static_cast<float>(fineHeight) * (kHeightStep / kSubLevels) + kRailTop; }
+float trackRailY(float fineHeight) { return fineHeight * (kHeightStep / kSubLevels) + kRailTop; }
+
+glm::dvec3 trackWorldPoint(const World& world, const TrackEdge& edge, bool forward, double dist) {
+    const std::vector<TrackSample>& sm = edge.samples;
+    if (sm.empty()) return {0.0, 0.0, 0.0};
+    const double s = std::clamp(forward ? dist : static_cast<double>(edge.length) - dist, 0.0,
+                                static_cast<double>(edge.length));
+    usize lo = 0, hi = sm.size() - 1;
+    while (lo + 1 < hi) {
+        const usize mid = (lo + hi) / 2;
+        if (static_cast<double>(sm[mid].s) <= s) lo = mid;
+        else hi = mid;
+    }
+    const TrackSample& a = sm[lo];
+    const TrackSample& b = sm[std::min(lo + 1, sm.size() - 1)];
+    const double span = static_cast<double>(b.s - a.s);
+    const double k = span > 0.0 ? std::clamp((s - static_cast<double>(a.s)) / span, 0.0, 1.0) : 0.0;
+    const double x =
+        (static_cast<double>(a.p.x) + (static_cast<double>(b.p.x) - a.p.x) * k) / static_cast<double>(kTrackUnits);
+    const double z =
+        (static_cast<double>(a.p.z) + (static_cast<double>(b.p.z) - a.p.z) * k) / static_cast<double>(kTrackUnits);
+    const double hf = static_cast<double>(a.hf) + (static_cast<double>(b.hf) - a.hf) * k;
+    const double nominalY = hf * (static_cast<double>(kHeightStep) / kSubLevels);
+    const double baseY = liftedTrackBaseY(world, edge, x, z, nominalY, s);
+    return {x, baseY + static_cast<double>(kRailTop), z};
+}
 
 void buildTrackMesh(const World& world, const TrackEdge& edge, TilePos anchor, MeshBuilder& out) {
     const auto& sm = edge.samples;
@@ -93,7 +151,7 @@ void buildTrackMesh(const World& world, const TrackEdge& edge, TilePos anchor, M
         const TrackSample& b = sm[std::min(i + 1, sm.size() - 1)];
         glm::vec2 t(static_cast<float>(b.p.x - a.p.x), static_cast<float>(b.p.z - a.p.z));
         t = glm::length(t) > 0.0f ? glm::normalize(t) : glm::vec2(1, 0);
-        frames[i].p = glm::vec3(sm[i].p.x * kUnit - anchor.x, sm[i].h * k, sm[i].p.z * kUnit - anchor.y);
+        frames[i].p = glm::vec3(sm[i].p.x * kUnit - anchor.x, sm[i].hf * k, sm[i].p.z * kUnit - anchor.y);
         frames[i].left = glm::vec2(t.y, -t.x);
     }
     const auto at = [](const Frame& f, float side, float dy) {
@@ -126,8 +184,9 @@ void buildTrackMesh(const World& world, const TrackEdge& edge, TilePos anchor, M
     for (usize j = 0; j < frames.size(); ++j) {
         const auto structure = [&](usize seg) { return seg < segments && kind[seg] != TrackStructure::Ground; };
         if (structure(j) || (j > 0 && structure(j - 1))) continue;
-        const float ground = static_cast<float>(track::terrainAt(world, sm[j].p)) * k;
-        frames[j].p.y = std::max(frames[j].p.y, ground + 0.012f - kBallastTop);
+        const double wx = static_cast<double>(sm[j].p.x) * kUnit, wz = static_cast<double>(sm[j].p.z) * kUnit;
+        frames[j].p.y = static_cast<float>(
+            liftedTrackBaseY(world, edge, wx, wz, static_cast<double>(frames[j].p.y), static_cast<double>(sm[j].s)));
     }
     for (usize i = 0; i + 1 < frames.size(); ++i) {
         const Frame& a = frames[i];
@@ -147,7 +206,10 @@ void buildTrackMesh(const World& world, const TrackEdge& edge, TilePos anchor, M
         if (crossing[i]) {
             // Level crossing: a deck just above the road surface, between and beside the rails.
             const auto deck = [&](usize j) {
-                const float road = static_cast<float>(track::terrainAt(world, sm[j].p)) * k + 0.03f;
+                const float road =
+                    static_cast<float>(terrainHeightAt(world.map, static_cast<double>(sm[j].p.x) * kUnit,
+                                                       static_cast<double>(sm[j].p.z) * kUnit)) +
+                    0.03f;
                 return std::max(kRailTop - 0.004f, road - frames[j].p.y);
             };
             const float da = deck(i), db = deck(i + 1);
@@ -206,9 +268,10 @@ void buildTrackMesh(const World& world, const TrackEdge& edge, TilePos anchor, M
         for (const auto& [s, abutment] : supports) {
             const Frame f = frameAt(s);
             const glm::vec2 fwd(-f.left.y, f.left.x);
-            const TPoint ground{static_cast<i32>(std::lround((f.p.x + anchor.x) * kTrackUnits)),
-                                static_cast<i32>(std::lround((f.p.z + anchor.y) * kTrackUnits))};
-            const float base = static_cast<float>(track::terrainAt(world, ground)) * k - 0.15f;
+            const float base =
+                static_cast<float>(terrainHeightAt(world.map, static_cast<double>(f.p.x) + anchor.x,
+                                                   static_cast<double>(f.p.z) + anchor.y)) -
+                0.15f;
             const float top = f.p.y + kBallastTop - kDeckDepth;
             if (base >= top) continue;
             orientedBox(out, f.p, fwd, f.left, abutment ? 0.14f : 0.09f, abutment ? 0.42f : 0.3f, base, top, kConcreteSide,
